@@ -1,0 +1,102 @@
+"""Hailo export reads image size and model identity from the checkpoint."""
+
+from __future__ import annotations
+
+import platform
+import tempfile
+import unittest
+from pathlib import Path
+
+from core.export.hailo import (
+    calibration_note,
+    compile_hef,
+    match_calibration_dataset,
+    parse_checkpoint,
+    unsupported_host_reason,
+)
+
+
+class _Model:
+    def __init__(self, yaml_file: str, names: dict[int, str]) -> None:
+        self.yaml = {"yaml_file": yaml_file}
+        self.names = names
+
+
+class HailoCheckpointTests(unittest.TestCase):
+    def test_yolo26_locks_image_size_and_skips_nms_thresholds(self) -> None:
+        info = parse_checkpoint(
+            {
+                "train_args": {"task": "detect", "imgsz": 640, "data": "missing.yaml"},
+                "model": _Model("yolo26n.yaml", {0: "Board"}),
+            }
+        )
+        self.assertTrue(info.ok)
+        self.assertEqual(info.family, "yolo26")
+        self.assertEqual(info.size, "n")
+        self.assertEqual(info.imgsz, 640)
+        self.assertEqual(info.class_names, ["Board"])
+        self.assertFalse(info.bake_nms)
+        self.assertIsNone(info.data_yaml)
+        self.assertIn("640", info.summary())
+
+    def test_yolo11_bakes_nms_thresholds(self) -> None:
+        info = parse_checkpoint(
+            {
+                "train_args": {"task": "detect", "imgsz": [640, 640], "data": "missing.yaml"},
+                "model": _Model("yolo11s.yaml", {0: "Board"}),
+            }
+        )
+        self.assertTrue(info.ok)
+        self.assertEqual(info.family, "yolo11")
+        self.assertEqual(info.size, "s")
+        self.assertEqual(info.imgsz, 640)
+        self.assertTrue(info.bake_nms)
+
+    def test_non_detection_is_rejected(self) -> None:
+        info = parse_checkpoint(
+            {
+                "train_args": {"task": "segment", "imgsz": 640},
+                "model": _Model("yolo11n-seg.yaml", {0: "A"}),
+            }
+        )
+        self.assertFalse(info.ok)
+
+    def test_dataset_match_uses_the_yaml_stored_in_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            yaml_path = root / "resolved_data.yaml"
+            yaml_path.write_text("path: .\n", encoding="utf-8")
+            matched = match_calibration_dataset(
+                str(yaml_path),
+                [
+                    {
+                        "dataset_id": "set-a",
+                        "dataset_root": str(root),
+                        "resolved_yaml_path": str(yaml_path),
+                        "data_yaml_path": None,
+                    }
+                ],
+            )
+            self.assertEqual(matched, "set-a")
+            self.assertIsNone(match_calibration_dataset(str(root / "gone.yaml"), []))
+
+    def test_calibration_note_explains_quantization(self) -> None:
+        empty = calibration_note(None, 0)
+        self.assertIn("do not train", empty)
+        small = calibration_note("boards", 4)
+        self.assertIn("4 validation images", small)
+        self.assertIn("300", small)
+
+    def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
+        reason = unsupported_host_reason()
+        if platform.system() == "Linux" and platform.machine().lower() in {"x86_64", "amd64"}:
+            self.assertIsNone(reason)
+            return
+        self.assertIn("Linux x86_64", reason or "")
+        with self.assertRaises(RuntimeError) as caught:
+            compile_hef("model.pt", "hailo8l", "data.yaml", 640, "out")
+        self.assertIn("Linux x86_64", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

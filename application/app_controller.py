@@ -278,3 +278,129 @@ class AppController:
             "size_bytes": out_file.stat().st_size,
             "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+
+    # ---------- Hailo HEF ----------
+    def inspect_for_hef(self, source: str, run_id: str | None, upload: str | None) -> dict[str, Any]:
+        """Describe a .pt file and preselect the calibration dataset stored inside it."""
+        from core.export.hailo import calibration_note, load_weight_info, match_calibration_dataset
+
+        datasets = self._hef_calibration_datasets()
+        choices = [(row["label"], row["dataset_id"]) for row in datasets]
+        weight_path, path_message = self._resolve_hef_weights(source, run_id, upload)
+        if weight_path is None:
+            return {
+                "text": path_message + "\n\n" + calibration_note(None, 0),
+                "dataset_choices": choices,
+                "dataset_id": None,
+                "bake_nms": False,
+                "ok": False,
+            }
+        info = load_weight_info(weight_path)
+        if not info.ok:
+            return {
+                "text": info.summary(),
+                "dataset_choices": choices,
+                "dataset_id": None,
+                "bake_nms": False,
+                "ok": False,
+            }
+        matched_id = match_calibration_dataset(info.data_yaml, datasets)
+        matched = next((row for row in datasets if row["dataset_id"] == matched_id), None)
+        if matched is None:
+            text = info.summary() + "\n\n" + calibration_note(None, 0)
+            selected = None
+        else:
+            text = info.summary() + "\n\n" + calibration_note(matched["dataset_name"], matched["val_count"])
+            selected = matched["dataset_id"]
+        return {
+            "text": text,
+            "dataset_choices": choices,
+            "dataset_id": selected,
+            "bake_nms": info.bake_nms,
+            "ok": True,
+        }
+
+    def export_hef(
+        self,
+        source: str,
+        run_id: str | None,
+        upload: str | None,
+        chip: str,
+        dataset_id: str | None,
+        conf: float = 0.25,
+        iou: float = 0.5,
+    ) -> dict[str, Any]:
+        """Compile the selected detection .pt to .hef using the image size stored in the file."""
+        from core.export.hailo import compile_hef, load_weight_info
+
+        for job in self.list_runs():
+            if job.status in {"queued", "starting", "running", "stopping"}:
+                raise RuntimeError("A training run is still active. Convert after it finishes.")
+        weight_path, path_message = self._resolve_hef_weights(source, run_id, upload)
+        if weight_path is None:
+            raise ValueError(path_message)
+        info = load_weight_info(weight_path)
+        if not info.ok or info.imgsz is None:
+            raise ValueError(info.message or "This .pt file cannot be converted.")
+        dataset = self.get_dataset(dataset_id or "")
+        val_count = dataset.splits.get("val").image_count if dataset and dataset.splits.get("val") else 0
+        if dataset is None or not dataset.resolved_yaml_path or val_count < 1:
+            raise ValueError("Choose a dataset that has validation images. Those images quantize the .hef file.")
+        hef_path = compile_hef(
+            weights_path=weight_path,
+            chip=chip,
+            data_yaml=dataset.resolved_yaml_path,
+            imgsz=info.imgsz,
+            dest_dir=self.workspace.exports_dir / "hef",
+            conf=float(conf),
+            iou=float(iou),
+            bake_nms=info.bake_nms,
+        )
+        self.logger.info("Exported Hailo HEF: %s", hef_path)
+        return {
+            "file_path": str(hef_path),
+            "message": (
+                f"HEF ready: **`{hef_path.name}`** · image size {info.imgsz} · "
+                f"{val_count} validation images · chip `{chip}`."
+            ),
+        }
+
+    def _hef_calibration_datasets(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for dataset in self.list_datasets():
+            val = dataset.splits.get("val")
+            val_count = val.image_count if val else 0
+            if val_count < 1 or not dataset.resolved_yaml_path:
+                continue
+            rows.append(
+                {
+                    "dataset_id": dataset.dataset_id,
+                    "dataset_name": dataset.dataset_name,
+                    "dataset_root": dataset.dataset_root,
+                    "resolved_yaml_path": dataset.resolved_yaml_path,
+                    "data_yaml_path": dataset.data_yaml_path,
+                    "val_count": val_count,
+                    "label": f"{dataset.dataset_name} (val {val_count} images)",
+                }
+            )
+        return rows
+
+    def _resolve_hef_weights(self, source: str, run_id: str | None, upload: str | None) -> tuple[Path | None, str]:
+        if source == "upload":
+            upload_path = Path(str(upload)) if upload else None
+            if upload_path is None or not upload_path.is_file():
+                return None, "Upload a .pt file to convert."
+            return upload_path, ""
+        job = self.training_service.get_current_job(run_id=run_id or None)
+        if job is None:
+            return None, "Select a run, or upload a .pt file."
+        candidates: list[Path] = []
+        if job.best_checkpoint_path:
+            candidates.append(Path(job.best_checkpoint_path))
+        if job.run_dir:
+            candidates.append(Path(job.run_dir) / "weights" / "best.pt")
+            candidates.append(Path(job.run_dir) / "ultralytics" / "weights" / "best.pt")
+        found = next((path for path in candidates if path.is_file()), None)
+        if found is None:
+            return None, f"Run `{job.run_name}` does not have best.pt yet. Wait until at least one epoch finishes."
+        return found, ""

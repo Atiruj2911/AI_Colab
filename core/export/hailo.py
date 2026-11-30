@@ -1,0 +1,270 @@
+"""Read a trained Ultralytics .pt and compile it to a Hailo .hef file.
+
+Image size, task, family, and class names come from the checkpoint. The caller
+chooses the chip and the validation images used to quantize the model.
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from config.defaults import DETECT_MODEL_FAMILIES
+
+HAILO_CHIP_CHOICES: list[tuple[str, str]] = [
+    ("Hailo-8", "hailo8"),
+    ("Hailo-8L", "hailo8l"),
+    ("Hailo-10H", "hailo10h"),
+    ("Hailo-15H", "hailo15h"),
+    ("Hailo-15L", "hailo15l"),
+]
+HAILO_ARCHS = {value for _, value in HAILO_CHIP_CHOICES}
+_NMS_BAKED_FAMILIES = {"yolov8", "yolo11"}
+_FAMILY_PREFIXES = ("yolov8", "yolo11", "yolo26")
+
+
+@dataclass
+class HailoWeightInfo:
+    ok: bool
+    message: str = ""
+    weights_path: str = ""
+    task: str = ""
+    family: str = ""
+    size: str = ""
+    imgsz: int | None = None
+    class_names: list[str] = field(default_factory=list)
+    data_yaml: str | None = None
+    bake_nms: bool = False
+
+    def summary(self) -> str:
+        if not self.ok:
+            return self.message
+        label = DETECT_MODEL_FAMILIES.get(self.family, {}).get("label", self.family or "Unknown model")
+        size_info = DETECT_MODEL_FAMILIES.get(self.family, {}).get("sizes", {}).get(self.size, {})
+        size_text = size_info.get("description") or self.size or "unknown size"
+        names = ", ".join(self.class_names[:8]) or "—"
+        if len(self.class_names) > 8:
+            names += f" +{len(self.class_names) - 8}"
+        lines = [
+            f"**{label}** · {size_text} · detect · image size **{self.imgsz}** · classes: {names}",
+            "Image size follows this file.",
+        ]
+        if self.bake_nms:
+            lines.append("Confidence and IoU are written into the .hef for this model.")
+        else:
+            lines.append("Confidence and IoU stay on the device for this model, so they are not set here.")
+        return "\n\n".join(lines)
+
+
+def calibration_note(dataset_name: str | None, val_count: int) -> str:
+    """Explain the images used to quantize a .hef file. They are not a second training run."""
+    if not dataset_name or val_count <= 0:
+        return (
+            "Choose a dataset that has validation images. "
+            "Those images quantize the file so it fits the Hailo chip. They do not train it again."
+        )
+    note = (
+        f"Calibration dataset: **{dataset_name}** · {val_count} validation images. "
+        "These images quantize the file. They do not train it again."
+    )
+    if val_count < 300:
+        note += " Hailo recommends at least 300 validation images. Conversion still uses the images in this dataset."
+    return note
+
+
+def unsupported_host_reason() -> str | None:
+    """Hailo Dataflow Compiler compiles only on Linux x86_64."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux" and machine in {"x86_64", "amd64"}:
+        return None
+    return (
+        "Hailo compilation runs on Linux x86_64. "
+        "On Colab, install the Hailo Dataflow Compiler wheel in this environment, then convert again."
+    )
+
+
+def parse_checkpoint(ckpt: Any) -> HailoWeightInfo:
+    """Read export settings from an Ultralytics checkpoint dict."""
+    if not isinstance(ckpt, dict):
+        return HailoWeightInfo(False, "This .pt file does not contain Ultralytics training details.")
+    model = ckpt.get("model")
+    if model is None:
+        return HailoWeightInfo(False, "This .pt file does not contain a model.")
+    args = _mapping(ckpt.get("train_args"))
+    task = str(args.get("task") or getattr(model, "task", "") or "")
+    if task != "detect":
+        return HailoWeightInfo(False, "Hailo export in this studio supports detection models.")
+    yaml_info = _mapping(getattr(model, "yaml", None))
+    family, size = _family_and_size(str(yaml_info.get("yaml_file") or ""))
+    imgsz = _positive_int(args.get("imgsz"))
+    if imgsz is None:
+        return HailoWeightInfo(False, "This .pt file does not record the image size used for training.")
+    names = _class_names(getattr(model, "names", None))
+    data_yaml = _existing_file(args.get("data"))
+    return HailoWeightInfo(
+        ok=True,
+        task=task,
+        family=family,
+        size=size,
+        imgsz=imgsz,
+        class_names=names,
+        data_yaml=data_yaml,
+        bake_nms=family in _NMS_BAKED_FAMILIES,
+    )
+
+
+def load_weight_info(path: str | Path) -> HailoWeightInfo:
+    """Load a .pt file and return the settings the Hailo export must follow."""
+    weight_path = Path(path)
+    if not weight_path.is_file():
+        return HailoWeightInfo(False, "The .pt file was not found.", weights_path=str(weight_path))
+    try:
+        import torch
+        import ultralytics  # noqa: F401  (registers checkpoint classes)
+
+        checkpoint = torch.load(weight_path, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        return HailoWeightInfo(False, f"Could not read this .pt file: {exc}", weights_path=str(weight_path))
+    info = parse_checkpoint(checkpoint)
+    info.weights_path = str(weight_path)
+    return info
+
+
+def match_calibration_dataset(data_yaml: str | None, datasets: list[dict[str, Any]]) -> str | None:
+    """Pick the workspace dataset that still contains the yaml path stored in the checkpoint."""
+    if not data_yaml:
+        return None
+    try:
+        wanted = str(Path(data_yaml).resolve())
+    except OSError:
+        wanted = str(data_yaml)
+    for dataset in datasets:
+        for key in ("resolved_yaml_path", "data_yaml_path"):
+            candidate = dataset.get(key)
+            if not candidate:
+                continue
+            try:
+                if str(Path(candidate).resolve()) == wanted:
+                    return str(dataset.get("dataset_id") or "")
+            except OSError:
+                continue
+        root = dataset.get("dataset_root")
+        if root:
+            try:
+                Path(wanted).resolve().relative_to(Path(root).resolve())
+                return str(dataset.get("dataset_id") or "")
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def compile_hef(
+    weights_path: str | Path,
+    chip: str,
+    data_yaml: str | Path,
+    imgsz: int,
+    dest_dir: str | Path,
+    conf: float = 0.25,
+    iou: float = 0.5,
+    bake_nms: bool = False,
+) -> Path:
+    """Compile one detection checkpoint to a .hef file and copy it into dest_dir."""
+    reason = unsupported_host_reason()
+    if reason:
+        raise RuntimeError(reason)
+    arch = str(chip or "").lower()
+    if arch not in HAILO_ARCHS:
+        raise ValueError(f"Choose a Hailo chip. Valid targets are {', '.join(sorted(HAILO_ARCHS))}.")
+    yaml_path = Path(data_yaml)
+    if not yaml_path.is_file():
+        raise FileNotFoundError("The calibration dataset yaml was not found.")
+    try:
+        from hailo_sdk_client import ClientRunner  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Install the Hailo Dataflow Compiler wheel in this environment before converting."
+        ) from exc
+
+    from ultralytics import YOLO
+
+    export_args: dict[str, Any] = {
+        "format": "hailo",
+        "name": arch,
+        "imgsz": int(imgsz),
+        "data": str(yaml_path),
+    }
+    if bake_nms:
+        export_args["conf"] = float(conf)
+        export_args["iou"] = float(iou)
+    output = YOLO(str(weights_path)).export(**export_args)
+    produced = _find_hef(Path(output))
+    destination_dir = Path(dest_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    destination = destination_dir / f"{Path(weights_path).stem}_{arch}_{stamp}.hef"
+    shutil.copy2(produced, destination)
+    return destination
+
+
+def _find_hef(output: Path) -> Path:
+    if output.is_file() and output.suffix == ".hef":
+        return output
+    if output.is_dir():
+        files = sorted(output.glob("*.hef"))
+        if files:
+            return files[0]
+    raise FileNotFoundError("Hailo compilation finished without a .hef file.")
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, SimpleNamespace):
+        return vars(value)
+    if hasattr(value, "__dict__"):
+        return dict(vars(value))
+    return {}
+
+
+def _family_and_size(yaml_file: str) -> tuple[str, str]:
+    stem = Path(yaml_file).stem.lower()
+    for prefix in _FAMILY_PREFIXES:
+        if stem.startswith(prefix):
+            return prefix, stem[len(prefix):]
+    return "", ""
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return number
+
+
+def _class_names(names: Any) -> list[str]:
+    if isinstance(names, dict):
+        ordered = sorted(names.items(), key=lambda item: int(item[0]) if str(item[0]).isdigit() else str(item[0]))
+        return [str(name) for _, name in ordered]
+    if isinstance(names, (list, tuple)):
+        return [str(name) for name in names]
+    return []
+
+
+def _existing_file(value: Any) -> str | None:
+    if not value:
+        return None
+    path = Path(str(value))
+    if path.is_file():
+        return str(path)
+    return None
