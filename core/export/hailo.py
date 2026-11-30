@@ -6,8 +6,11 @@ chooses the chip and the validation images used to quantize the model.
 
 from __future__ import annotations
 
+import json
+import os
 import platform
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -189,6 +192,24 @@ def match_calibration_dataset(data_yaml: str | None, datasets: list[dict[str, An
     return None
 
 
+def hailo_python() -> Path | None:
+    """Return a Python that has the Hailo compiler, when the app itself is on a newer Python."""
+    candidates: list[Path] = []
+    configured = os.environ.get("HAILO_PYTHON")
+    if configured:
+        candidates.append(Path(configured))
+    marker = Path("/content/hailo-python.txt")
+    if marker.is_file():
+        recorded = marker.read_text(encoding="utf-8").strip()
+        if recorded:
+            candidates.append(Path(recorded))
+    candidates.append(Path("/content/hailo-py310/bin/python"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def compile_hef(
     weights_path: str | Path,
     chip: str,
@@ -209,13 +230,40 @@ def compile_hef(
     yaml_path = Path(data_yaml)
     if not yaml_path.is_file():
         raise FileNotFoundError("The calibration dataset yaml was not found.")
+    if os.environ.get("HAILO_COMPILE_CHILD") == "1" or _hailo_sdk_installed():
+        return _compile_hef_here(weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms)
+    helper = hailo_python()
+    if helper is None:
+        raise RuntimeError(
+            "Install the Hailo Dataflow Compiler into Python 3.10, then convert again. "
+            "On Colab, upload the wheel to /content and run the installer cell."
+        )
+    return _compile_hef_with(helper, weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms)
+
+
+def _hailo_sdk_installed() -> bool:
     try:
         from hailo_sdk_client import ClientRunner  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "Install the Hailo Dataflow Compiler wheel in this environment before converting."
-        ) from exc
+    except ImportError:
+        return False
+    return True
 
+
+def _compile_hef_here(
+    weights_path: str | Path,
+    arch: str,
+    yaml_path: Path,
+    imgsz: int,
+    dest_dir: str | Path,
+    conf: float,
+    iou: float,
+    bake_nms: bool,
+) -> Path:
+    if not _hailo_sdk_installed():
+        raise RuntimeError(
+            "Install the Hailo Dataflow Compiler into Python 3.10, then convert again. "
+            "On Colab, upload the wheel to /content and run the installer cell."
+        )
     from ultralytics import YOLO
 
     export_args: dict[str, Any] = {
@@ -235,6 +283,54 @@ def compile_hef(
     destination = destination_dir / f"{Path(weights_path).stem}_{arch}_{stamp}.hef"
     shutil.copy2(produced, destination)
     return destination
+
+
+def _compile_hef_with(
+    python: Path,
+    weights_path: str | Path,
+    arch: str,
+    yaml_path: Path,
+    imgsz: int,
+    dest_dir: str | Path,
+    conf: float,
+    iou: float,
+    bake_nms: bool,
+) -> Path:
+    """Run the compiler with the Python 3.10 environment prepared on Colab."""
+    project_root = Path(__file__).resolve().parents[2]
+    payload = {
+        "weights_path": str(weights_path),
+        "chip": arch,
+        "data_yaml": str(yaml_path),
+        "imgsz": int(imgsz),
+        "dest_dir": str(dest_dir),
+        "conf": float(conf),
+        "iou": float(iou),
+        "bake_nms": bool(bake_nms),
+    }
+    code = (
+        "import json, os, sys\n"
+        "os.environ['HAILO_COMPILE_CHILD'] = '1'\n"
+        "from core.export.hailo import compile_hef\n"
+        "print('HAILO_HEF_PATH=' + str(compile_hef(**json.loads(sys.stdin.read()))))\n"
+    )
+    env = os.environ.copy()
+    env["HAILO_COMPILE_CHILD"] = "1"
+    env["PYTHONPATH"] = str(project_root) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [str(python), "-c", code],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        cwd=str(project_root),
+        env=env,
+    )
+    produced = [line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("HAILO_HEF_PATH=")]
+    if proc.returncode != 0 or not produced:
+        detail = (proc.stderr or proc.stdout).strip()
+        tail = detail[-2000:] if detail else "Hailo compilation failed in the Python 3.10 environment."
+        raise RuntimeError(tail)
+    return Path(produced[-1])
 
 
 def _find_hef(output: Path) -> Path:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import tempfile
+import os
 import unittest
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from core.export.hailo import (
     build_uploaded_calibration_yaml,
     calibration_note,
     compile_hef,
+    hailo_python,
     match_calibration_dataset,
     parse_checkpoint,
     unsupported_host_reason,
@@ -99,6 +101,20 @@ class HailoCheckpointTests(unittest.TestCase):
         small = calibration_note("boards", 4)
         self.assertIn("4 validation images", small)
         self.assertIn("300", small)
+
+    def test_hailo_python_comes_from_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python"
+            python.write_text("", encoding="utf-8")
+            previous = os.environ.get("HAILO_PYTHON")
+            os.environ["HAILO_PYTHON"] = str(python)
+            try:
+                self.assertEqual(hailo_python(), python)
+            finally:
+                if previous is None:
+                    os.environ.pop("HAILO_PYTHON", None)
+                else:
+                    os.environ["HAILO_PYTHON"] = previous
 
     def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
         reason = unsupported_host_reason()
