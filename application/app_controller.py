@@ -30,6 +30,19 @@ from application.services.session_service import SessionService
 from application.services.training_service import TrainingService
 
 
+def _hef_file_paths(upload: Any) -> list[str]:
+    if not upload:
+        return []
+    items = upload if isinstance(upload, (list, tuple)) else [upload]
+    paths: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("path") or item.get("name")
+        if item:
+            paths.append(str(item))
+    return paths
+
+
 class AppController:
     """Orchestrates all Phase 1 services and isolates UI callbacks from implementation details."""
 
@@ -290,6 +303,7 @@ class AppController:
         if weight_path is None:
             return {
                 "text": path_message + "\n\n" + calibration_note(None, 0),
+                "model_text": path_message,
                 "dataset_choices": choices,
                 "dataset_id": None,
                 "bake_nms": False,
@@ -299,6 +313,7 @@ class AppController:
         if not info.ok:
             return {
                 "text": info.summary(),
+                "model_text": info.summary(),
                 "dataset_choices": choices,
                 "dataset_id": None,
                 "bake_nms": False,
@@ -314,6 +329,7 @@ class AppController:
             selected = matched["dataset_id"]
         return {
             "text": text,
+            "model_text": info.summary(),
             "dataset_choices": choices,
             "dataset_id": selected,
             "bake_nms": info.bake_nms,
@@ -329,6 +345,8 @@ class AppController:
         dataset_id: str | None,
         conf: float = 0.25,
         iou: float = 0.5,
+        calib_source: str = "dataset",
+        images: Any = None,
     ) -> dict[str, Any]:
         """Compile the selected detection .pt to .hef using the image size stored in the file."""
         from core.export.hailo import compile_hef, load_weight_info
@@ -342,14 +360,25 @@ class AppController:
         info = load_weight_info(weight_path)
         if not info.ok or info.imgsz is None:
             raise ValueError(info.message or "This .pt file cannot be converted.")
-        dataset = self.get_dataset(dataset_id or "")
-        val_count = dataset.splits.get("val").image_count if dataset and dataset.splits.get("val") else 0
-        if dataset is None or not dataset.resolved_yaml_path or val_count < 1:
-            raise ValueError("Choose a dataset that has validation images. Those images quantize the .hef file.")
+        if calib_source == "upload":
+            from datetime import datetime
+            from core.export.hailo import build_uploaded_calibration_yaml
+
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            data_yaml, val_count = build_uploaded_calibration_yaml(
+                _hef_file_paths(images),
+                self.workspace.temp_dir / "hef_calib" / stamp,
+            )
+        else:
+            dataset = self.get_dataset(dataset_id or "")
+            val_count = dataset.splits.get("val").image_count if dataset and dataset.splits.get("val") else 0
+            if dataset is None or not dataset.resolved_yaml_path or val_count < 1:
+                raise ValueError("Choose a dataset that has validation images. Those images quantize the .hef file.")
+            data_yaml = dataset.resolved_yaml_path
         hef_path = compile_hef(
             weights_path=weight_path,
             chip=chip,
-            data_yaml=dataset.resolved_yaml_path,
+            data_yaml=data_yaml,
             imgsz=info.imgsz,
             dest_dir=self.workspace.exports_dir / "hef",
             conf=float(conf),

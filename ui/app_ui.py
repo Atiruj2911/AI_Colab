@@ -12,6 +12,7 @@ from config.defaults import APP_NAME, DEFAULT_MONITOR_REFRESH_SECONDS
 from ui.annotate_api import create_annotate_router
 from ui.components.common import render_job_sidebar_pill
 from ui.pages.annotate import build_annotate_page
+from ui.pages.convert import build_convert_page
 from ui.pages.dataset import build_dataset_page
 from ui.pages.home import build_home_page
 from ui.pages.models import build_models_page
@@ -26,6 +27,7 @@ PAGE_KEYS = [
     ("annotate", "Annotation"),
     ("prepare", "Prepare"),
     ("training", "Training"),
+    ("convert", "Convert"),
     ("models", "Models"),
     ("settings", "Settings"),
 ]
@@ -87,6 +89,7 @@ def build_app(controller: AppController) -> tuple[gr.Blocks, gr.Theme, str]:
                     "annotate": build_annotate_page(controller),
                     "prepare": build_prepare_page(controller),
                     "training": build_training_workspace_page(controller),
+                    "convert": build_convert_page(controller),
                     "models": build_models_page(controller),
                     "settings": build_settings_page(controller),
                 }

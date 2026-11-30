@@ -2,7 +2,7 @@
 - Top: Dataset Selector / Run Selector / Reconnect
 - Left (~58%): Training Setup (with Conditional Fields by Training Mode) + Training Monitor & 4 Charts
 - Right (~42%): Model Testing (Manual Only: Update Best Model -> Upload Images -> Previous/Next -> Detect)
-- Bottom: Checkpoint & Export (.pt snapshot) and optional Hailo .hef conversion
+- Bottom: Checkpoint & Export (.pt snapshot)
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from typing import Any
 import gradio as gr
 
 from application.app_controller import AppController
-from core.export.hailo import HAILO_CHIP_CHOICES
 from config.defaults import (
     ALLOWED_IMG_SIZES,
     DEFAULT_BATCH_SIZE,
@@ -217,7 +216,6 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
     init_job: JobState | None = init_snap.get("job")
     init_run_id = init_job.run_id if init_job else (run_choices[0][1] if run_choices else None)
     init_ds_notice = _dataset_readiness_notice(controller, init_ds)
-    init_hef = controller.inspect_for_hef("run", init_run_id, None)
 
     with gr.Column(visible=False) as container:
         gr.HTML(
@@ -459,54 +457,6 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
             btn_export_bundle = gr.Button("Export Selected Checkpoint", variant="secondary", scale=3)
         export_file = gr.File(label="Snapshot Download", interactive=False)
         export_msg = gr.Markdown("")
-
-        gr.Markdown("### Hailo (.hef)")
-        gr.Markdown(
-            "Convert a detection .pt for a Hailo chip. The program reads the model and image size from the file. "
-            "Compilation runs on Linux x86_64 after the Hailo Dataflow Compiler is installed, such as on Colab."
-        )
-        hef_source = gr.Radio(
-            label="Weight source",
-            choices=[("best.pt of the selected run", "run"), ("Upload a .pt", "upload")],
-            value="run",
-        )
-        hef_upload = gr.File(
-            label="Upload .pt",
-            file_types=[".pt"],
-            type="filepath",
-            visible=False,
-        )
-        hef_info = gr.Markdown(init_hef["text"])
-        with gr.Row():
-            hef_chip = gr.Dropdown(
-                label="Hailo chip",
-                choices=HAILO_CHIP_CHOICES,
-                value="hailo8l",
-            )
-            hef_calib = gr.Dropdown(
-                label="Calibration dataset",
-                choices=init_hef["dataset_choices"],
-                value=init_hef["dataset_id"],
-            )
-        hef_conf = gr.Slider(
-            label="Confidence in .hef",
-            minimum=0.05,
-            maximum=0.95,
-            step=0.05,
-            value=0.25,
-            visible=bool(init_hef["bake_nms"]),
-        )
-        hef_iou = gr.Slider(
-            label="IoU in .hef",
-            minimum=0.05,
-            maximum=0.95,
-            step=0.05,
-            value=0.50,
-            visible=bool(init_hef["bake_nms"]),
-        )
-        btn_hef = gr.Button("Convert to .hef", variant="primary")
-        hef_file = gr.File(label="HEF download", interactive=False)
-        hef_msg = gr.Markdown("")
 
         # ================================================================ HANDLERS
         def _on_dataset_change(ds_id: str | None):
@@ -768,33 +718,7 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
                 return last_res.get("annotated")
             return paths[idx]
 
-        def _refresh_hef(source: str, selected_run: str | None, upload: str | None):
-            view = controller.inspect_for_hef(source, selected_run, upload)
-            show_thresholds = bool(view["bake_nms"])
-            return (
-                gr.update(visible=(source == "upload")),
-                view["text"],
-                gr.update(choices=view["dataset_choices"], value=view["dataset_id"]),
-                gr.update(visible=show_thresholds),
-                gr.update(visible=show_thresholds),
-            )
-
-        def _handle_hef(
-            source: str,
-            selected_run: str | None,
-            upload: str | None,
-            chip: str,
-            dataset_id: str | None,
-            conf: float,
-            iou: float,
-        ):
-            try:
-                result = controller.export_hef(source, selected_run, upload, chip, dataset_id, conf, iou)
-                return result["file_path"], result["message"]
-            except Exception as exc:
-                return None, f"Convert error: {exc}"
-
-        # ---- Export handlers (.pt snapshot while training, Hailo compile when idle)
+        # ---- Export handlers (.pt snapshot while training)
         def _handle_export(selected_run: str | None, which: str, bundle: bool):
             try:
                 info = controller.export_pt_checkpoint(run_id=selected_run or None, which=which, include_bundle=bundle)
@@ -897,16 +821,6 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
             fn=lambda r, w: _handle_export(r, w, True),
             inputs=[run_selector, export_which_dd],
             outputs=[export_file, export_msg],
-        )
-        hef_outputs = [hef_upload, hef_info, hef_calib, hef_conf, hef_iou]
-        hef_inputs = [hef_source, run_selector, hef_upload]
-        hef_source.change(fn=_refresh_hef, inputs=hef_inputs, outputs=hef_outputs)
-        hef_upload.change(fn=_refresh_hef, inputs=hef_inputs, outputs=hef_outputs)
-        run_selector.change(fn=_refresh_hef, inputs=hef_inputs, outputs=hef_outputs)
-        btn_hef.click(
-            fn=_handle_hef,
-            inputs=[hef_source, run_selector, hef_upload, hef_chip, hef_calib, hef_conf, hef_iou],
-            outputs=[hef_file, hef_msg],
         )
 
     return {

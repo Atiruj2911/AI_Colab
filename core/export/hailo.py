@@ -61,6 +61,31 @@ class HailoWeightInfo:
         return "\n\n".join(lines)
 
 
+_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+def build_uploaded_calibration_yaml(image_paths: list[str], dest_dir: str | Path) -> tuple[Path, int]:
+    """Turn loose images into a one-folder dataset the Hailo exporter can read."""
+    images = [Path(path) for path in image_paths if Path(path).is_file() and Path(path).suffix.lower() in _IMAGE_SUFFIXES]
+    if not images:
+        raise ValueError("Upload at least one image. These images quantize the file. They do not train it again.")
+    root = Path(dest_dir)
+    image_dir = root / "images"
+    label_dir = root / "labels"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    label_dir.mkdir(parents=True, exist_ok=True)
+    for index, source in enumerate(images):
+        stem = f"{index:04d}"
+        shutil.copy2(source, image_dir / f"{stem}{source.suffix.lower()}")
+        (label_dir / f"{stem}.txt").write_text("", encoding="utf-8")
+    yaml_path = root / "data.yaml"
+    yaml_path.write_text(
+        f"path: {root.as_posix()}\ntrain: images\nval: images\nnames:\n  0: object\n",
+        encoding="utf-8",
+    )
+    return yaml_path, len(images)
+
+
 def calibration_note(dataset_name: str | None, val_count: int) -> str:
     """Explain the images used to quantize a .hef file. They are not a second training run."""
     if not dataset_name or val_count <= 0:

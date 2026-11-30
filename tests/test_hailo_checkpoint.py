@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from core.export.hailo import (
+    build_uploaded_calibration_yaml,
     calibration_note,
     compile_hef,
     match_calibration_dataset,
@@ -79,6 +80,18 @@ class HailoCheckpointTests(unittest.TestCase):
             )
             self.assertEqual(matched, "set-a")
             self.assertIsNone(match_calibration_dataset(str(root / "gone.yaml"), []))
+
+    def test_uploaded_images_become_a_calibration_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "board.jpg"
+            image.write_bytes(b"not-a-real-jpeg")
+            yaml_path, count = build_uploaded_calibration_yaml([str(image), str(root / "notes.txt")], root / "calib")
+            self.assertEqual(count, 1)
+            self.assertTrue(yaml_path.is_file())
+            self.assertTrue((root / "calib" / "images" / "0000.jpg").is_file())
+            text = yaml_path.read_text(encoding="utf-8")
+            self.assertIn("val: images", text)
 
     def test_calibration_note_explains_quantization(self) -> None:
         empty = calibration_note(None, 0)
