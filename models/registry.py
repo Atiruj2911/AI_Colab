@@ -31,9 +31,11 @@ class ModelRegistry:
 
 
 def build_default_registry() -> ModelRegistry:
-    """Register Phase 1 adapters (YOLO11 Detection)."""
-    from models.yolo.yolo_adapter import Yolo11DetectionAdapter
+    """Register Ultralytics detection adapters for YOLOv8, YOLO11, and YOLO26."""
+    from config.defaults import DETECT_MODEL_FAMILIES
+    from models.yolo.yolo_adapter import UltralyticsDetectionAdapter
 
     registry = ModelRegistry()
-    registry.register(Yolo11DetectionAdapter())
+    for family_id in DETECT_MODEL_FAMILIES:
+        registry.register(UltralyticsDetectionAdapter(family_id))
     return registry

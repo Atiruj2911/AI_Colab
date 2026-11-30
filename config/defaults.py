@@ -6,39 +6,74 @@ APP_NAME = "AI Training Studio"
 APP_VERSION = "0.1.0-mvp"
 APP_PHASE = "Phase 1 — End-to-End MVP"
 
-# Supported model family and tasks in Phase 1 (extensible via ModelRegistry in Phase 4)
+# Detection families share one Ultralytics train/predict path. The UI picks a family, then a size.
 DEFAULT_MODEL_FAMILY = "yolo11"
+DEFAULT_MODEL_SIZE = "s"
 DEFAULT_TASK = "detect"
 
+_SIZE_SPECS = (
+    ("n", "Nano", "fastest training and lowest VRAM usage"),
+    ("s", "Small", "balanced speed and accuracy"),
+    ("m", "Medium", "higher accuracy with moderate VRAM"),
+    ("l", "Large", "high accuracy for larger GPUs"),
+    ("x", "Extra Large", "highest capacity and VRAM demand"),
+)
+
+
+def _detection_family(label: str, weight_stem: str) -> dict:
+    sizes: dict[str, dict[str, str]] = {}
+    for key, size_label, detail in _SIZE_SPECS:
+        model_id = f"{weight_stem}{key}"
+        sizes[key] = {
+            "model_id": model_id,
+            "pretrained_weights": f"{model_id}.pt",
+            "size_label": size_label,
+            "description": f"{size_label} — {detail}",
+        }
+    return {"label": label, "sizes": sizes}
+
+
+DETECT_MODEL_FAMILIES = {
+    "yolov8": _detection_family("YOLOv8", "yolov8"),
+    "yolo11": _detection_family("YOLO11", "yolo11"),
+    "yolo26": _detection_family("YOLO26", "yolo26"),
+}
+
+# Legacy single-dropdown map used by the unused training page.
 YOLO11_MODEL_VARIANTS = {
-    "YOLO11n": {
-        "model_id": "yolo11n",
-        "pretrained_weights": "yolo11n.pt",
-        "description": "Nano — fastest training and lowest VRAM usage",
-    },
-    "YOLO11s": {
-        "model_id": "yolo11s",
-        "pretrained_weights": "yolo11s.pt",
-        "description": "Small — balanced speed and accuracy",
-    },
-    "YOLO11m": {
-        "model_id": "yolo11m",
-        "pretrained_weights": "yolo11m.pt",
-        "description": "Medium — higher accuracy with moderate VRAM",
-    },
-    "YOLO11l": {
-        "model_id": "yolo11l",
-        "pretrained_weights": "yolo11l.pt",
-        "description": "Large — high accuracy for larger GPUs",
-    },
-    "YOLO11x": {
-        "model_id": "yolo11x",
-        "pretrained_weights": "yolo11x.pt",
-        "description": "Extra Large — highest capacity and VRAM demand",
-    },
+    f"YOLO11{size}": {
+        "model_id": info["model_id"],
+        "pretrained_weights": info["pretrained_weights"],
+        "description": info["description"],
+    }
+    for size, info in DETECT_MODEL_FAMILIES["yolo11"]["sizes"].items()
 }
 
 DEFAULT_MODEL_VARIANT_LABEL = "YOLO11s"
+
+
+def family_choices() -> list[tuple[str, str]]:
+    return [(meta["label"], family_id) for family_id, meta in DETECT_MODEL_FAMILIES.items()]
+
+
+def size_choices(family_id: str | None) -> list[tuple[str, str]]:
+    family = DETECT_MODEL_FAMILIES.get(family_id or "") or DETECT_MODEL_FAMILIES[DEFAULT_MODEL_FAMILY]
+    return [(f"{size} — {info['size_label']}", size) for size, info in family["sizes"].items()]
+
+
+def model_spec(family_id: str | None, size: str | None) -> dict[str, str] | None:
+    family = DETECT_MODEL_FAMILIES.get(family_id or "")
+    if family is None:
+        return None
+    return family["sizes"].get(size or "")
+
+
+def official_pretrained_names() -> set[str]:
+    return {
+        info["pretrained_weights"]
+        for family in DETECT_MODEL_FAMILIES.values()
+        for info in family["sizes"].values()
+    }
 
 # Training defaults & safety bounds
 DEFAULT_EPOCHS = 50

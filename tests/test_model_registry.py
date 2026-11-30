@@ -20,6 +20,41 @@ class TestModelRegistry(unittest.TestCase):
         self.assertIn("pt", caps.supported_export_formats)
         self.assertIn("onnx", caps.supported_export_formats)
 
+    def test_v8_v11_and_v26_validate_their_own_sizes(self) -> None:
+        registry = build_default_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            yaml_file = Path(tmp) / "data.yaml"
+            yaml_file.write_text("train: a\nval: b\nnames: [x]\n", encoding="utf-8")
+            for family, stem in (("yolov8", "yolov8"), ("yolo11", "yolo11"), ("yolo26", "yolo26")):
+                adapter = registry.get(family, "detect")
+                caps = adapter.get_capabilities()
+                self.assertEqual(set(caps.variants), {f"{stem}{size}" for size in "nsmlx"})
+                ok = TrainRequest(
+                    session_id="s1",
+                    run_id="r1",
+                    run_name="r1",
+                    dataset_id="d1",
+                    dataset_yaml=str(yaml_file),
+                    model_family=family,
+                    model_variant=f"{stem}n",
+                    pretrained_weights=f"{stem}n.pt",
+                    mode="train",
+                )
+                self.assertEqual(adapter.validate_train_request(ok), [])
+                foreign = "yolo11n" if family != "yolo11" else "yolov8n"
+                bad = TrainRequest(
+                    session_id="s1",
+                    run_id="r1",
+                    run_name="r1",
+                    dataset_id="d1",
+                    dataset_yaml=str(yaml_file),
+                    model_family=family,
+                    model_variant=foreign,
+                    pretrained_weights=f"{foreign}.pt",
+                    mode="train",
+                )
+                self.assertTrue(adapter.validate_train_request(bad))
+
     def test_unknown_model_raises_key_error(self) -> None:
         registry = build_default_registry()
         with self.assertRaises(KeyError):

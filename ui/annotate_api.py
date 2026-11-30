@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from application.app_controller import AppController
+from config.defaults import DETECT_MODEL_FAMILIES
 from core.dataset.entries import SPLITS
 from utils.validation import format_bytes
 
@@ -47,8 +48,13 @@ def _imported_models(controller: AppController) -> list[dict[str, str]]:
 
 
 PRETRAINED_MODELS = [
-    {"label": "yolo11n.pt (โมเดลเล็ก เร็ว — โหลดอัตโนมัติ)", "path": "yolo11n.pt"},
-    {"label": "yolo11s.pt (โมเดลกลาง — โหลดอัตโนมัติ)", "path": "yolo11s.pt"},
+    {
+        "label": f"{family['label']}{size}.pt ({info['size_label']} — โหลดอัตโนมัติ)",
+        "path": info["pretrained_weights"],
+    }
+    for family in DETECT_MODEL_FAMILIES.values()
+    for size, info in family["sizes"].items()
+    if size in {"n", "s"}
 ]
 
 

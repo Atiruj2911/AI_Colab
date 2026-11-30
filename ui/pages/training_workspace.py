@@ -21,11 +21,15 @@ from config.defaults import (
     DEFAULT_EPOCHS,
     DEFAULT_IMG_SIZE,
     DEFAULT_IOU_THRESHOLD,
-    DEFAULT_MODEL_VARIANT_LABEL,
+    DEFAULT_MODEL_FAMILY,
+    DEFAULT_MODEL_SIZE,
     DEFAULT_PATIENCE,
     DEFAULT_SEED,
     DEFAULT_WORKERS,
-    YOLO11_MODEL_VARIANTS,
+    DETECT_MODEL_FAMILIES,
+    family_choices,
+    model_spec,
+    size_choices,
 )
 from core.schemas import JobState
 from infrastructure.monitoring.system_monitor import get_available_devices
@@ -263,32 +267,45 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
                 # --- Mode 1: Train New (visible by default)
                 with gr.Column(visible=True) as train_new_group:
                     with gr.Row():
-                        train_model_dd = gr.Dropdown(
+                        train_family_dd = gr.Dropdown(
                             label="Model",
-                            choices=list(YOLO11_MODEL_VARIANTS.keys()),
-                            value=DEFAULT_MODEL_VARIANT_LABEL,
-                            scale=5,
+                            choices=family_choices(),
+                            value=DEFAULT_MODEL_FAMILY,
+                            scale=3,
+                        )
+                        train_size_dd = gr.Dropdown(
+                            label="Size",
+                            choices=size_choices(DEFAULT_MODEL_FAMILY),
+                            value=DEFAULT_MODEL_SIZE,
+                            scale=3,
                         )
                         train_weights_tb = gr.Textbox(
                             label="Pretrained Weight",
-                            value=YOLO11_MODEL_VARIANTS[DEFAULT_MODEL_VARIANT_LABEL]["pretrained_weights"],
-                            scale=5,
+                            value=model_spec(DEFAULT_MODEL_FAMILY, DEFAULT_MODEL_SIZE)["pretrained_weights"],
+                            scale=4,
                         )
 
                 # --- Mode 2: Fine-tune (hidden until selected; preserves values)
                 with gr.Column(visible=False) as finetune_group:
                     gr.Markdown("_Starts a new training run initialized from your selected weights._")
                     with gr.Row():
-                        ft_model_dd = gr.Dropdown(
+                        ft_family_dd = gr.Dropdown(
                             label="Model",
-                            choices=list(YOLO11_MODEL_VARIANTS.keys()),
-                            value=DEFAULT_MODEL_VARIANT_LABEL,
-                            scale=4,
+                            choices=family_choices(),
+                            value=DEFAULT_MODEL_FAMILY,
+                            scale=3,
+                        )
+                        ft_size_dd = gr.Dropdown(
+                            label="Size",
+                            choices=size_choices(DEFAULT_MODEL_FAMILY),
+                            value=DEFAULT_MODEL_SIZE,
+                            scale=3,
                         )
                         ft_weights_tb = gr.Textbox(
                             label="Pretrained Weight",
+                            value=model_spec(DEFAULT_MODEL_FAMILY, DEFAULT_MODEL_SIZE)["pretrained_weights"],
                             placeholder="Path to .pt weight or upload below",
-                            scale=6,
+                            scale=4,
                         )
                     ft_weight_file = gr.File(
                         label="Upload Weight (.pt)",
@@ -446,9 +463,39 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
             notice = _dataset_readiness_notice(controller, ds_id)
             return gr.update(value=(f"**Notice:** {notice}" if notice else ""), visible=bool(notice))
 
-        def _on_train_model_change(label: str):
-            spec = YOLO11_MODEL_VARIANTS.get(label)
+        def _weights_for(family: str, size: str) -> str:
+            spec = model_spec(family, size)
             return spec["pretrained_weights"] if spec else "yolo11s.pt"
+
+        def _on_family_change(family: str, size: str):
+            choices = size_choices(family)
+            valid = {value for _, value in choices}
+            picked = size if size in valid else (choices[0][1] if choices else DEFAULT_MODEL_SIZE)
+            return gr.update(choices=choices, value=picked), _weights_for(family, picked)
+
+        def _on_size_change(family: str, size: str):
+            return _weights_for(family, size)
+
+        def _resume_identity(weights: str) -> tuple[str, str]:
+            try:
+                wanted = str(Path(weights).resolve())
+            except OSError:
+                wanted = ""
+            for job in controller.list_runs():
+                ckpt = job.last_checkpoint_path
+                if not ckpt:
+                    continue
+                try:
+                    same = str(Path(ckpt).resolve()) == wanted
+                except OSError:
+                    same = False
+                if not same:
+                    continue
+                family = job.model_family if job.model_family in DETECT_MODEL_FAMILIES else DEFAULT_MODEL_FAMILY
+                known = {info["model_id"] for info in DETECT_MODEL_FAMILIES[family]["sizes"].values()}
+                variant = job.model_variant if job.model_variant in known else next(iter(known))
+                return family, variant
+            return DEFAULT_MODEL_FAMILY, "yolo11s"
 
         def _on_ft_upload(fpath: str | None):
             return fpath if fpath else gr.update()
@@ -482,8 +529,8 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
 
         def _handle_start(
             ds_id, mode,
-            train_model_label, train_weights,
-            ft_model_label, ft_weights, ft_uploaded,
+            train_family, train_size, train_weights,
+            ft_family, ft_size, ft_weights, ft_uploaded,
             resume_ckpt, resume_uploaded,
             epochs, batch, imgsz, device, run_name, workers, seed,
             optimizer, lr0, patience, save_best, save_last,
@@ -493,15 +540,17 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
                 return ("Error: Select a dataset before starting training.", *no_mon)
 
             if mode == "train":
-                spec = YOLO11_MODEL_VARIANTS.get(train_model_label)
+                spec = model_spec(train_family, train_size)
                 if not spec:
-                    return ("Error: Select a valid YOLO11 model.", *no_mon)
+                    return ("Error: Select a valid model and size.", *no_mon)
+                model_family = train_family
                 model_id = spec["model_id"]
                 eff_weights = (train_weights or "").strip() or spec["pretrained_weights"]
             elif mode == "fine_tune":
-                spec = YOLO11_MODEL_VARIANTS.get(ft_model_label)
+                spec = model_spec(ft_family, ft_size)
                 if not spec:
-                    return ("Error: Select a valid YOLO11 model.", *no_mon)
+                    return ("Error: Select a valid model and size.", *no_mon)
+                model_family = ft_family
                 model_id = spec["model_id"]
                 eff_weights = ft_uploaded if ft_uploaded else (ft_weights or "").strip()
                 if not eff_weights:
@@ -510,11 +559,12 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
                 eff_weights = resume_uploaded if resume_uploaded else (resume_ckpt or "").strip()
                 if not eff_weights or not Path(eff_weights).is_file():
                     return ("Error: Select or upload a valid last.pt checkpoint to resume.", *no_mon)
-                model_id = "yolo11s"
+                model_family, model_id = _resume_identity(eff_weights)
 
             try:
                 job = controller.start_training(
                     dataset_id=ds_id,
+                    model_family=model_family,
                     model_variant=model_id,
                     pretrained_weights=eff_weights,
                     epochs=int(epochs),
@@ -575,17 +625,26 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
                 gr.update(interactive=_stop_enabled(job)),
             )
 
-        def _refresh_full(selected_ds: str | None, selected_run: str | None):
+        def _refresh_full(
+            selected_ds: str | None,
+            selected_run: str | None,
+            mode: str = "train",
+            resume_ckpt: str | None = None,
+            resume_upload: str | None = None,
+        ):
             ds_list = _dataset_choices(controller)
             ds_val = selected_ds if any(d[1] == selected_ds for d in ds_list) else (ds_list[0][1] if ds_list else None)
             notice = _dataset_readiness_notice(controller, ds_val)
             mon = _refresh_monitor(selected_run)
             snap = controller.get_monitor_snapshot(run_id=selected_run or None)
+            # Re-apply mode panels on entry. A hidden page column forgets nested visible=False.
+            mode_panels = _on_mode_change(mode or "train", resume_ckpt, resume_upload)
             return (
                 gr.update(choices=ds_list, value=ds_val),
                 gr.update(value=(f"**Notice:** {notice}" if notice else ""), visible=bool(notice)),
                 *mon,
                 gr.update(visible=reconnect_needed(snap)),
+                *mode_panels,
             )
 
         # ---- Manual Testing handlers (NEVER auto-update, NEVER auto-detect)
@@ -673,7 +732,18 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
 
         # ---- wiring
         dataset_dd.change(fn=_on_dataset_change, inputs=[dataset_dd], outputs=[ds_notice_md])
-        train_model_dd.change(fn=_on_train_model_change, inputs=[train_model_dd], outputs=[train_weights_tb])
+        train_family_dd.change(
+            fn=_on_family_change,
+            inputs=[train_family_dd, train_size_dd],
+            outputs=[train_size_dd, train_weights_tb],
+        )
+        train_size_dd.change(fn=_on_size_change, inputs=[train_family_dd, train_size_dd], outputs=[train_weights_tb])
+        ft_family_dd.change(
+            fn=_on_family_change,
+            inputs=[ft_family_dd, ft_size_dd],
+            outputs=[ft_size_dd, ft_weights_tb],
+        )
+        ft_size_dd.change(fn=_on_size_change, inputs=[ft_family_dd, ft_size_dd], outputs=[ft_weights_tb])
         ft_weight_file.change(fn=_on_ft_upload, inputs=[ft_weight_file], outputs=[ft_weights_tb])
 
         mode_rd.change(
@@ -706,8 +776,8 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
             fn=_handle_start,
             inputs=[
                 dataset_dd, mode_rd,
-                train_model_dd, train_weights_tb,
-                ft_model_dd, ft_weights_tb, ft_weight_file,
+                train_family_dd, train_size_dd, train_weights_tb,
+                ft_family_dd, ft_size_dd, ft_weights_tb, ft_weight_file,
                 resume_ckpt_dd, resume_upload_file,
                 epochs_num, batch_num, imgsz_dd, device_dd, run_name_tb, workers_num, seed_num,
                 optimizer_dd, lr0_num, patience_num, chk_save_best, chk_save_last,
@@ -760,6 +830,19 @@ def build_training_workspace_page(controller: AppController) -> dict[str, Any]:
         "btn_reconnect": btn_reconnect,
         "monitor_refresh_outputs": mon_outputs,
         "refresh_fn": _refresh_full,
-        "refresh_inputs": [dataset_dd, run_selector],
-        "refresh_outputs": [dataset_dd, ds_notice_md, *mon_outputs, btn_reconnect],
+        "refresh_inputs": [dataset_dd, run_selector, mode_rd, resume_ckpt_dd, resume_upload_file],
+        "refresh_outputs": [
+            dataset_dd,
+            ds_notice_md,
+            *mon_outputs,
+            btn_reconnect,
+            train_new_group,
+            finetune_group,
+            resume_group,
+            resume_ckpt_dd,
+            resume_empty_md,
+            batch_num,
+            imgsz_dd,
+            btn_start,
+        ],
     }

@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 from PIL import Image
 
-from config.defaults import DEFAULT_MODEL_FAMILY, DEFAULT_TASK
+from config.defaults import DEFAULT_MODEL_FAMILY, DEFAULT_TASK, official_pretrained_names
 from core.dataset.annotation_io import (
     Box,
     boxes_to_pixel_rows,
@@ -260,8 +260,7 @@ class AnnotationService:
     ) -> dict[str, Any]:
         """Run AI detection on a single image and write its label immediately (with backup)."""
         weights_str = str(weights_path).strip() if weights_path else ""
-        known_pretrained = {"yolo11n.pt", "yolo11s.pt", "yolo11m.pt"}
-        if not weights_str or (weights_str not in known_pretrained and not Path(weights_str).exists()):
+        if not weights_str or (weights_str not in official_pretrained_names() and not Path(weights_str).exists()):
             raise ValueError("กรุณาเลือกโมเดล (.pt) ที่ต้องการใช้")
 
         report, entry = self._entry(dataset_id, split, key)
@@ -482,8 +481,7 @@ class AnnotationService:
         allow_overwrite: bool = False,
     ) -> dict[str, Any]:
         weights_str = str(weights_path).strip() if weights_path else ""
-        known_pretrained = {"yolo11n.pt", "yolo11s.pt", "yolo11m.pt"}
-        if not weights_str or (weights_str not in known_pretrained and not Path(weights_str).exists()):
+        if not weights_str or (weights_str not in official_pretrained_names() and not Path(weights_str).exists()):
             raise ValueError("กรุณาเลือกโมเดล (.pt) ที่ต้องการใช้ทำ Auto-Label")
         if scope not in {"unlabeled", "all"}:
             raise ValueError("scope ไม่ถูกต้อง")

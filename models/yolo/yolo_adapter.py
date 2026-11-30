@@ -1,4 +1,4 @@
-"""Ultralytics YOLO11 Detection adapter implementing BaseModelAdapter."""
+"""Ultralytics detection adapter for YOLOv8, YOLO11, and YOLO26."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ from PIL import Image
 
 from config.defaults import (
     ALLOWED_IMG_SIZES,
+    DETECT_MODEL_FAMILIES,
     MAX_BATCH_SIZE,
     MAX_EPOCHS,
     MIN_BATCH_SIZE,
     MIN_EPOCHS,
-    YOLO11_MODEL_VARIANTS,
+    official_pretrained_names,
 )
 from core.schemas import DetectionBox, EpochMetric, ExportArtifact, InferenceResult, TrainRequest
 from models.base_adapter import BaseModelAdapter, ModelCapabilities
@@ -123,26 +124,32 @@ def _extract_epoch_metric_from_trainer(
     )
 
 
-class Yolo11DetectionAdapter(BaseModelAdapter):
-    """Phase 1 adapter for Ultralytics YOLO11 Object Detection (n / s / m)."""
+class UltralyticsDetectionAdapter(BaseModelAdapter):
+    """Ultralytics object-detection adapter. One instance per family (YOLOv8, YOLO11, YOLO26)."""
 
-    VALID_VARIANTS = {spec["model_id"] for spec in YOLO11_MODEL_VARIANTS.values()}
+    def __init__(self, family_id: str) -> None:
+        family = DETECT_MODEL_FAMILIES[family_id]
+        self.family_id = family_id
+        self.family_label = family["label"]
+        self.valid_variants = {info["model_id"] for info in family["sizes"].values()}
+        self.known_pretrained = {info["pretrained_weights"] for info in family["sizes"].values()}
+        self._variants = {info["model_id"]: info for info in family["sizes"].values()}
 
     def get_capabilities(self) -> ModelCapabilities:
         return ModelCapabilities(
-            model_family="yolo11",
+            model_family=self.family_id,
             task="detect",
-            display_name="Ultralytics YOLO11 (Object Detection)",
-            variants=YOLO11_MODEL_VARIANTS,
+            display_name=f"Ultralytics {self.family_label} (Object Detection)",
+            variants=self._variants,
             supported_modes=["train", "fine_tune", "resume"],
             supported_export_formats=["pt", "onnx"],
         )
 
     def validate_train_request(self, request: TrainRequest) -> list[str]:
         errors: list[str] = []
-        if request.model_variant not in self.VALID_VARIANTS:
+        if request.model_variant not in self.valid_variants:
             errors.append(
-                f"ไม่รองรับขนาดโมเดล '{request.model_variant}' (Phase 1 รองรับ: {', '.join(sorted(self.VALID_VARIANTS))})"
+                f"ไม่รองรับขนาดโมเดล '{request.model_variant}' ({self.family_label} รองรับ: {', '.join(sorted(self.valid_variants))})"
             )
         if request.mode not in {"train", "fine_tune", "resume"}:
             errors.append(
@@ -154,8 +161,7 @@ class Yolo11DetectionAdapter(BaseModelAdapter):
                 errors.append(f"โหมด Resume ต้องระบุไฟล์ Checkpoint (last.pt) ที่มีอยู่จริง: {request.pretrained_weights}")
         if request.mode == "fine_tune":
             wp = Path(request.pretrained_weights)
-            known_pretrained = {spec["pretrained_weights"] for spec in YOLO11_MODEL_VARIANTS.values()}
-            if request.pretrained_weights not in known_pretrained and not wp.is_file():
+            if request.pretrained_weights not in self.known_pretrained and not wp.is_file():
                 errors.append(f"โหมด Fine-tune ไม่พบไฟล์ Weight: {request.pretrained_weights}")
         if not (MIN_EPOCHS <= request.epochs <= MAX_EPOCHS):
             errors.append(f"Epochs ต้องอยู่ระหว่าง {MIN_EPOCHS} ถึง {MAX_EPOCHS}")
@@ -194,7 +200,7 @@ class Yolo11DetectionAdapter(BaseModelAdapter):
 
         if on_log:
             on_log(
-                f"[YOLO11Adapter] Loading weights: {weights_target} | device={device} | "
+                f"[{self.family_label}] Loading weights: {weights_target} | device={device} | "
                 f"epochs={request.epochs} | batch={request.batch_size} | imgsz={request.imgsz}"
             )
 
@@ -208,6 +214,9 @@ class Yolo11DetectionAdapter(BaseModelAdapter):
                 trainer.stop = True
 
         def _handle_fit_epoch_end(trainer: Any) -> None:
+            # Ultralytics 8.4 fires this once more after the last epoch to log best metrics.
+            if int(getattr(trainer, "epoch", 0)) >= int(request.epochs):
+                return
             metric = _extract_epoch_metric_from_trainer(trainer, start_time, request.epochs)
             if on_epoch_end:
                 on_epoch_end(metric)
@@ -361,8 +370,7 @@ class Yolo11DetectionAdapter(BaseModelAdapter):
         from ultralytics import YOLO
 
         weights_str = str(weights_path)
-        known_pretrained = {"yolo11n.pt", "yolo11s.pt", "yolo11m.pt"}
-        if weights_str not in known_pretrained and not Path(weights_path).exists():
+        if weights_str not in official_pretrained_names() and not Path(weights_path).exists():
             raise FileNotFoundError(f"ไม่พบไฟล์โมเดล: {weights_path}")
         model = YOLO(weights_str)
         output: list[tuple[str, int, int, list[DetectionBox]]] = []

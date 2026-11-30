@@ -141,17 +141,22 @@ def build_app(controller: AppController) -> tuple[gr.Blocks, gr.Theme, str]:
             outputs=pages["annotate"]["refresh_outputs"],
         )
 
-        def _open_model_test(run_id: str | None, dataset_id: str | None):
+        def _open_model_test(run_id, dataset_id, mode, resume_ckpt, resume_upload):
             if run_id:
                 controller.session_service.update_session(active_run_id=run_id)
-            return pages["training"]["refresh_fn"](dataset_id, run_id)
+            return pages["training"]["refresh_fn"](dataset_id, run_id, mode, resume_ckpt, resume_upload)
 
+        training_refresh_inputs = pages["training"]["refresh_inputs"]
         pages["models"]["btn_test"].click(
             fn=lambda: _switch_page("training"),
             outputs=switch_outputs,
         ).then(
             fn=_open_model_test,
-            inputs=[pages["models"]["run_dd"], pages["training"]["refresh_inputs"][0]],
+            inputs=[
+                pages["models"]["run_dd"],
+                training_refresh_inputs[0],
+                *training_refresh_inputs[2:],
+            ],
             outputs=pages["training"]["refresh_outputs"],
         )
 
