@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from config.app_config import AppConfig
 from core.export.exporter import ModelExporter
@@ -347,19 +347,26 @@ class AppController:
         iou: float = 0.5,
         calib_source: str = "dataset",
         images: Any = None,
+        on_stage: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Compile the selected detection .pt to .hef using the image size stored in the file."""
         from core.export.hailo import compile_hef, load_weight_info
 
+        def stage(message: str) -> None:
+            if on_stage is not None:
+                on_stage(message)
+
         for job in self.list_runs():
             if job.status in {"queued", "starting", "running", "stopping"}:
                 raise RuntimeError("A training run is still active. Convert after it finishes.")
+        stage("Reading the weight file")
         weight_path, path_message = self._resolve_hef_weights(source, run_id, upload)
         if weight_path is None:
             raise ValueError(path_message)
         info = load_weight_info(weight_path)
         if not info.ok or info.imgsz is None:
             raise ValueError(info.message or "This .pt file cannot be converted.")
+        stage("Preparing the calibration images")
         if calib_source == "upload":
             from datetime import datetime
             from core.export.hailo import build_uploaded_calibration_yaml
@@ -384,6 +391,7 @@ class AppController:
             conf=float(conf),
             iou=float(iou),
             bake_nms=info.bake_nms,
+            on_stage=on_stage,
         )
         self.logger.info("Exported Hailo HEF: %s", hef_path)
         return {

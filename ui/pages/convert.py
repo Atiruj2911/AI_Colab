@@ -160,22 +160,56 @@ def build_convert_page(controller: AppController) -> dict[str, Any]:
         def _refresh(weight_source, run_id, weight_file, calib_source, dataset_id, image_files):
             return _view(weight_source, run_id, weight_file, calib_source, dataset_id, image_files)
 
-        def _convert(weight_source, run_id, weight_file, chip, calib_source, dataset_id, image_files, conf, iou):
-            try:
-                result = controller.export_hef(
-                    weight_source,
-                    run_id,
-                    weight_file,
-                    chip,
-                    dataset_id,
-                    conf,
-                    iou,
-                    calib_source=calib_source,
-                    images=image_files,
-                )
-                return result["file_path"], result["message"]
-            except Exception as exc:
-                return None, f"Convert error: {exc}"
+        def _convert(
+            weight_source,
+            run_id,
+            weight_file,
+            chip,
+            calib_source,
+            dataset_id,
+            image_files,
+            conf,
+            iou,
+            progress=gr.Progress(),
+        ):
+            import queue
+            import threading
+
+            events: queue.Queue = queue.Queue()
+
+            def on_stage(message: str) -> None:
+                events.put(("stage", message))
+
+            def work() -> None:
+                try:
+                    result = controller.export_hef(
+                        weight_source,
+                        run_id,
+                        weight_file,
+                        chip,
+                        dataset_id,
+                        conf,
+                        iou,
+                        calib_source=calib_source,
+                        images=image_files,
+                        on_stage=on_stage,
+                    )
+                    events.put(("done", result))
+                except Exception as exc:
+                    events.put(("error", exc))
+
+            threading.Thread(target=work, daemon=True).start()
+            while True:
+                kind, payload = events.get()
+                if kind == "stage":
+                    progress(None, desc=payload)
+                    yield gr.skip(), f"**Current step:** {payload}"
+                elif kind == "done":
+                    yield payload["file_path"], payload["message"]
+                    return
+                else:
+                    yield None, f"Convert error: {payload}"
+                    return
 
         for trigger in (weight_source, run_dd, weight_file, calib_source, dataset_dd, image_files):
             trigger.change(fn=_refresh, inputs=refresh_inputs, outputs=refresh_outputs)

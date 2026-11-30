@@ -15,6 +15,7 @@ from core.export.hailo import (
     hailo_python,
     match_calibration_dataset,
     parse_checkpoint,
+    read_compile_stream,
     unsupported_host_reason,
 )
 
@@ -115,6 +116,26 @@ class HailoCheckpointTests(unittest.TestCase):
                     os.environ.pop("HAILO_PYTHON", None)
                 else:
                     os.environ["HAILO_PYTHON"] = previous
+
+    def test_compile_stream_reports_each_stage(self) -> None:
+        seen: list[str] = []
+        produced = read_compile_stream(
+            [
+                "HAILO_STAGE\tExporting the model to ONNX\n",
+                "noise from the compiler\n",
+                "HAILO_STAGE\tTuning the model from the calibration images\n",
+                "HAILO_HEF_PATH=/tmp/model.hef\n",
+            ],
+            seen.append,
+        )
+        self.assertEqual(
+            seen,
+            [
+                "Exporting the model to ONNX",
+                "Tuning the model from the calibration images",
+            ],
+        )
+        self.assertEqual(produced, "/tmp/model.hef")
 
     def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
         reason = unsupported_host_reason()

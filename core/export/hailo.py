@@ -11,6 +11,8 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -219,6 +221,7 @@ def compile_hef(
     conf: float = 0.25,
     iou: float = 0.5,
     bake_nms: bool = False,
+    on_stage: Callable[[str], None] | None = None,
 ) -> Path:
     """Compile one detection checkpoint to a .hef file and copy it into dest_dir."""
     reason = unsupported_host_reason()
@@ -231,14 +234,14 @@ def compile_hef(
     if not yaml_path.is_file():
         raise FileNotFoundError("The calibration dataset yaml was not found.")
     if os.environ.get("HAILO_COMPILE_CHILD") == "1" or _hailo_sdk_installed():
-        return _compile_hef_here(weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms)
+        return _compile_hef_here(weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms, on_stage)
     helper = hailo_python()
     if helper is None:
         raise RuntimeError(
             "Install the Hailo Dataflow Compiler into Python 3.10, then convert again. "
             "On Colab, upload the wheel to /content and run the installer cell."
         )
-    return _compile_hef_with(helper, weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms)
+    return _compile_hef_with(helper, weights_path, arch, yaml_path, imgsz, dest_dir, conf, iou, bake_nms, on_stage)
 
 
 def _hailo_sdk_installed() -> bool:
@@ -247,6 +250,24 @@ def _hailo_sdk_installed() -> bool:
     except ImportError:
         return False
     return True
+
+
+_STAGE_MARK = "HAILO_STAGE\t"
+_PATH_MARK = "HAILO_HEF_PATH="
+
+_RUNNER_STAGES = (
+    ("translate_onnx_model", "Translating the model for the Hailo chip"),
+    ("load_model_script", "Loading the optimization settings"),
+    ("optimize", "Tuning the model from the calibration images"),
+    ("compile", "Placing the model onto the Hailo chip"),
+)
+
+
+def _stage(on_stage: Callable[[str], None] | None, message: str) -> None:
+    if on_stage is not None:
+        on_stage(message)
+    elif os.environ.get("HAILO_COMPILE_CHILD") == "1":
+        print(_STAGE_MARK + message, flush=True)
 
 
 def _compile_hef_here(
@@ -258,6 +279,7 @@ def _compile_hef_here(
     conf: float,
     iou: float,
     bake_nms: bool,
+    on_stage: Callable[[str], None] | None,
 ) -> Path:
     if not _hailo_sdk_installed():
         raise RuntimeError(
@@ -265,6 +287,8 @@ def _compile_hef_here(
             "On Colab, upload the wheel to /content and run the installer cell."
         )
     from ultralytics import YOLO
+
+    import hailo_sdk_client
 
     export_args: dict[str, Any] = {
         "format": "hailo",
@@ -275,14 +299,45 @@ def _compile_hef_here(
     if bake_nms:
         export_args["conf"] = float(conf)
         export_args["iou"] = float(iou)
-    output = YOLO(str(weights_path)).export(**export_args)
+    runner_cls = hailo_sdk_client.ClientRunner
+    saved = {name: getattr(runner_cls, name) for name, _message in _RUNNER_STAGES}
+    for name, message in _RUNNER_STAGES:
+        original = saved[name]
+
+        def _wrapped(original=original, message=message):
+            def _call(self, *args, **kwargs):
+                _stage(on_stage, message)
+                return original(self, *args, **kwargs)
+
+            return _call
+
+        setattr(runner_cls, name, _wrapped())
+    try:
+        _stage(on_stage, "Exporting the model to ONNX")
+        output = YOLO(str(weights_path)).export(**export_args)
+    finally:
+        for name, original in saved.items():
+            setattr(runner_cls, name, original)
     produced = _find_hef(Path(output))
     destination_dir = Path(dest_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    _stage(on_stage, "Saving the .hef file")
     destination = destination_dir / f"{Path(weights_path).stem}_{arch}_{stamp}.hef"
     shutil.copy2(produced, destination)
     return destination
+
+
+def read_compile_stream(lines: Iterator[str], on_stage: Callable[[str], None] | None = None) -> str | None:
+    """Read compiler output and report each stage line. Returns the .hef path when one is printed."""
+    produced: str | None = None
+    for line in lines:
+        text = line.strip()
+        if text.startswith(_STAGE_MARK):
+            _stage(on_stage, text[len(_STAGE_MARK) :].strip())
+        elif text.startswith(_PATH_MARK):
+            produced = text[len(_PATH_MARK) :].strip()
+    return produced
 
 
 def _compile_hef_with(
@@ -295,6 +350,7 @@ def _compile_hef_with(
     conf: float,
     iou: float,
     bake_nms: bool,
+    on_stage: Callable[[str], None] | None,
 ) -> Path:
     """Run the compiler with the Python 3.10 environment prepared on Colab."""
     project_root = Path(__file__).resolve().parents[2]
@@ -312,25 +368,39 @@ def _compile_hef_with(
         "import json, os, sys\n"
         "os.environ['HAILO_COMPILE_CHILD'] = '1'\n"
         "from core.export.hailo import compile_hef\n"
-        "print('HAILO_HEF_PATH=' + str(compile_hef(**json.loads(sys.stdin.read()))))\n"
+        "print('HAILO_HEF_PATH=' + str(compile_hef(**json.loads(sys.stdin.read()))), flush=True)\n"
     )
     env = os.environ.copy()
     env["HAILO_COMPILE_CHILD"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(project_root) + os.pathsep + env.get("PYTHONPATH", "")
-    proc = subprocess.run(
-        [str(python), "-c", code],
-        input=json.dumps(payload),
+    proc = subprocess.Popen(
+        [str(python), "-u", "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        capture_output=True,
         cwd=str(project_root),
         env=env,
     )
-    produced = [line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("HAILO_HEF_PATH=")]
-    if proc.returncode != 0 or not produced:
-        detail = (proc.stderr or proc.stdout).strip()
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stderr_parts: list[str] = []
+
+    def _drain_stderr() -> None:
+        stderr_parts.append(proc.stderr.read())
+
+    drain = threading.Thread(target=_drain_stderr, daemon=True)
+    drain.start()
+    proc.stdin.write(json.dumps(payload))
+    proc.stdin.close()
+    produced = read_compile_stream(proc.stdout, on_stage)
+    return_code = proc.wait()
+    drain.join(timeout=5)
+    if return_code != 0 or not produced:
+        detail = "".join(stderr_parts).strip()
         tail = detail[-2000:] if detail else "Hailo compilation failed in the Python 3.10 environment."
         raise RuntimeError(tail)
-    return Path(produced[-1])
+    return Path(produced)
 
 
 def _find_hef(output: Path) -> Path:
