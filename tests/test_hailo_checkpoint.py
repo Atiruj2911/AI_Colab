@@ -13,6 +13,7 @@ from core.export.hailo import (
     calibration_note,
     compile_hef,
     compiler_failure_message,
+    compiler_memory_is_tight,
     hailo_python,
     match_calibration_dataset,
     parse_checkpoint,
@@ -151,6 +152,12 @@ class HailoCheckpointTests(unittest.TestCase):
         self.assertNotIn("Calibration:", message)
         killed = compiler_failure_message(raw, 137)
         self.assertIn("ran out of memory", killed)
+
+    def test_tight_colab_memory_needs_extra_swap(self) -> None:
+        tight = "MemAvailable:    8000000 kB\nSwapFree:           0 kB\n"
+        roomy = "MemAvailable:   24000000 kB\nSwapFree:    8000000 kB\n"
+        self.assertTrue(compiler_memory_is_tight(tight))
+        self.assertFalse(compiler_memory_is_tight(roomy))
 
     def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
         reason = unsupported_host_reason()

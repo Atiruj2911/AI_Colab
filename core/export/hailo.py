@@ -271,6 +271,46 @@ def _stage(on_stage: Callable[[str], None] | None, message: str) -> None:
         print(_STAGE_MARK + message, flush=True)
 
 
+def _meminfo_kib(meminfo: str, key: str) -> int:
+    prefix = key if key.endswith(":") else f"{key}:"
+    for line in meminfo.splitlines():
+        if line.startswith(prefix):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return 0
+
+
+def compiler_memory_is_tight(meminfo: str, minimum_gib: float = 20) -> bool:
+    """Hailo's chip-placement step is killed when RAM plus swap is about 12 GB."""
+    available = _meminfo_kib(meminfo, "MemAvailable:") + _meminfo_kib(meminfo, "SwapFree:")
+    return available / (1024 * 1024) < minimum_gib
+
+
+def _ensure_compiler_memory(on_stage: Callable[[str], None] | None) -> None:
+    """Add a swap file on Linux when the machine would otherwise kill the compiler."""
+    if platform.system() != "Linux":
+        return
+    meminfo_path = Path("/proc/meminfo")
+    if not meminfo_path.is_file():
+        return
+    meminfo = meminfo_path.read_text(encoding="utf-8", errors="replace")
+    if not compiler_memory_is_tight(meminfo):
+        return
+    swap_path = Path("/swapfile-hailo")
+    swaps = Path("/proc/swaps")
+    if swaps.is_file() and str(swap_path) in swaps.read_text(encoding="utf-8", errors="replace"):
+        return
+    _stage(on_stage, "Adding disk memory so the model can be placed on the Hailo chip")
+    if not swap_path.is_file() or swap_path.stat().st_size < 15 * 1024**3:
+        created = subprocess.run(["fallocate", "-l", "16G", str(swap_path)], check=False).returncode == 0
+        if not created:
+            subprocess.run(["dd", "if=/dev/zero", f"of={swap_path}", "bs=1M", "count=16384"], check=False)
+    subprocess.run(["chmod", "600", str(swap_path)], check=False)
+    subprocess.run(["mkswap", str(swap_path)], check=False)
+    subprocess.run(["swapon", str(swap_path)], check=False)
+
+
 def _compile_hef_here(
     weights_path: str | Path,
     arch: str,
@@ -287,6 +327,7 @@ def _compile_hef_here(
             "Install the Hailo Dataflow Compiler into Python 3.10, then convert again. "
             "On Colab, upload the wheel to /content and run the installer cell."
         )
+    _ensure_compiler_memory(on_stage)
     from ultralytics import YOLO
 
     import hailo_sdk_client
