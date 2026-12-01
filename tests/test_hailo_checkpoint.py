@@ -12,9 +12,11 @@ from core.export.hailo import (
     build_uploaded_calibration_yaml,
     calibration_note,
     compile_hef,
+    compiler_failure_message,
     hailo_python,
     match_calibration_dataset,
     parse_checkpoint,
+    progress_status,
     read_compile_stream,
     unsupported_host_reason,
 )
@@ -136,6 +138,19 @@ class HailoCheckpointTests(unittest.TestCase):
             ],
         )
         self.assertEqual(produced, "/tmp/model.hef")
+
+    def test_progress_bar_becomes_a_step_and_is_not_the_error(self) -> None:
+        raw = (
+            "Calibration: 0%| | 0/48 [00:00<?, ?it/s]\r"
+            "Calibration: 100%|████| 48/48 [01:10<00:00, 1.48s/it]\n"
+            "Full Quant Analysis: 100%|█| 2/2 [02:28<00:00, 74.35s/it]\n"
+        )
+        self.assertEqual(progress_status(raw.splitlines()[-1]), "Full Quant Analysis 100% (2/2)")
+        message = compiler_failure_message(raw + "Traceback (most recent call last):\nRuntimeError: compile failed\n", 1)
+        self.assertIn("compile failed", message)
+        self.assertNotIn("Calibration:", message)
+        killed = compiler_failure_message(raw, 137)
+        self.assertIn("ran out of memory", killed)
 
     def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
         reason = unsupported_host_reason()

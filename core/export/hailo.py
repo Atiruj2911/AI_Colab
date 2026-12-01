@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import threading
@@ -328,7 +329,49 @@ def _compile_hef_here(
     return destination
 
 
-def read_compile_stream(lines: Iterator[str], on_stage: Callable[[str], None] | None = None) -> str | None:
+_PROGRESS_RE = re.compile(
+    r"(?P<name>Calibration|Full Quant Analysis):\s*(?P<pct>\d+)%.*?(?P<done>\d+)/(?P<total>\d+)"
+)
+
+
+def progress_status(piece: str) -> str | None:
+    """Turn one Hailo progress-bar update into a short step name."""
+    match = _PROGRESS_RE.search(piece)
+    if match is None:
+        return None
+    return f"{match.group('name')} {match.group('pct')}% ({match.group('done')}/{match.group('total')})"
+
+
+def compiler_failure_message(stderr: str, return_code: int, notes: list[str] | None = None) -> str:
+    """Drop finished progress bars and keep the compiler's actual failure."""
+    kept: list[str] = []
+    for line in stderr.replace("\r", "\n").splitlines():
+        stripped = line.strip()
+        if not stripped or progress_status(stripped):
+            continue
+        kept.append(stripped)
+    for note in notes or []:
+        stripped = note.strip()
+        if stripped and progress_status(stripped) is None:
+            kept.append(stripped)
+    if kept:
+        return "\n".join(kept[-30:])
+    if return_code in {137, -9, 9}:
+        return (
+            "The compiler ran out of memory while placing the model onto the Hailo chip. "
+            "Calibration had already finished. Use a Colab runtime with more memory."
+        )
+    return (
+        "The compiler stopped while placing the model onto the Hailo chip "
+        f"(exit code {return_code}). Calibration had already finished."
+    )
+
+
+def read_compile_stream(
+    lines: Iterator[str],
+    on_stage: Callable[[str], None] | None = None,
+    notes: list[str] | None = None,
+) -> str | None:
     """Read compiler output and report each stage line. Returns the .hef path when one is printed."""
     produced: str | None = None
     for line in lines:
@@ -337,6 +380,8 @@ def read_compile_stream(lines: Iterator[str], on_stage: Callable[[str], None] | 
             _stage(on_stage, text[len(_STAGE_MARK) :].strip())
         elif text.startswith(_PATH_MARK):
             produced = text[len(_PATH_MARK) :].strip()
+        elif text and notes is not None:
+            notes.append(text)
     return produced
 
 
@@ -385,21 +430,41 @@ def _compile_hef_with(
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     stderr_parts: list[str] = []
+    stdout_notes: list[str] = []
+    last_progress = ""
 
     def _drain_stderr() -> None:
-        stderr_parts.append(proc.stderr.read())
+        nonlocal last_progress
+        pending = ""
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_parts.append(chunk)
+            pending += chunk
+            while True:
+                breaks = [index for index in (pending.find("\n"), pending.find("\r")) if index >= 0]
+                if not breaks:
+                    break
+                cut = min(breaks)
+                piece, pending = pending[:cut], pending[cut + 1 :]
+                status = progress_status(piece)
+                if status and status != last_progress:
+                    last_progress = status
+                    _stage(on_stage, status)
+        status = progress_status(pending)
+        if status and status != last_progress:
+            _stage(on_stage, status)
 
     drain = threading.Thread(target=_drain_stderr, daemon=True)
     drain.start()
     proc.stdin.write(json.dumps(payload))
     proc.stdin.close()
-    produced = read_compile_stream(proc.stdout, on_stage)
+    produced = read_compile_stream(proc.stdout, on_stage, stdout_notes)
     return_code = proc.wait()
-    drain.join(timeout=5)
+    drain.join(timeout=30)
     if return_code != 0 or not produced:
-        detail = "".join(stderr_parts).strip()
-        tail = detail[-2000:] if detail else "Hailo compilation failed in the Python 3.10 environment."
-        raise RuntimeError(tail)
+        raise RuntimeError(compiler_failure_message("".join(stderr_parts), return_code, stdout_notes))
     return Path(produced)
 
 
