@@ -213,6 +213,12 @@ def hailo_python() -> Path | None:
     return None
 
 
+def _ensure_hailo_user() -> None:
+    """Hailo reads the USER name while placing the model. Colab does not set it."""
+    if not os.environ.get("USER"):
+        os.environ["USER"] = "hailo"
+
+
 def compile_hef(
     weights_path: str | Path,
     chip: str,
@@ -225,6 +231,7 @@ def compile_hef(
     on_stage: Callable[[str], None] | None = None,
 ) -> Path:
     """Compile one detection checkpoint to a .hef file and copy it into dest_dir."""
+    _ensure_hailo_user()
     reason = unsupported_host_reason()
     if reason:
         raise RuntimeError(reason)
@@ -459,6 +466,7 @@ def _compile_hef_with(
     env = os.environ.copy()
     env["HAILO_COMPILE_CHILD"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    env["USER"] = os.environ.get("USER") or "hailo"
     env["PYTHONPATH"] = str(project_root) + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.Popen(
         [str(python), "-u", "-c", code],

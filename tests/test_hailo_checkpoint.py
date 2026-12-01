@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from core.export.hailo import (
+    _ensure_hailo_user,
     build_uploaded_calibration_yaml,
     calibration_note,
     compile_hef,
@@ -158,6 +159,17 @@ class HailoCheckpointTests(unittest.TestCase):
         roomy = "MemAvailable:   24000000 kB\nSwapFree:    8000000 kB\n"
         self.assertTrue(compiler_memory_is_tight(tight))
         self.assertFalse(compiler_memory_is_tight(roomy))
+
+    def test_missing_user_name_is_filled_for_hailo(self) -> None:
+        previous = os.environ.pop("USER", None)
+        try:
+            _ensure_hailo_user()
+            self.assertEqual(os.environ["USER"], "hailo")
+        finally:
+            if previous is None:
+                os.environ.pop("USER", None)
+            else:
+                os.environ["USER"] = previous
 
     def test_compile_is_blocked_outside_linux_x86_64(self) -> None:
         reason = unsupported_host_reason()
